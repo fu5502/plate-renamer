@@ -1,6 +1,6 @@
 # 车牌识别改名工具（plate-renamer）
 
-从视频中抽帧识别车牌，并把视频重命名为车牌号（如 `鄂AB173F.mp4`）。
+从视频中抽帧识别车牌，并把视频重命名为车牌号（如 `鄂A123344.mp4`）。
 离线 OCR（RapidOCR），不需要联网、不需要多模态模型。
 
 ## 功能
@@ -47,7 +47,7 @@ python tools/plate_tool.py rename <视频目录> --map map.json
 `map.json` 形如：
 
 ```json
-{"原文件名.mp4": "鄂AB173F.mp4"}
+{"原文件名.mp4": "鄂A123344.mp4"}
 ```
 
 ## 图形界面
