@@ -22,6 +22,10 @@ ocr:
 rename:
   map.json 形如 {"原文件名.mp4": "鄂A123344.mp4", ...}
   直接改名，不做任何备份（避免占用空间）；已存在同名目标则跳过并报告，文件被占用则报告 LOCKED。
+
+update:
+  python tools/plate_tool.py update   # 检查 GitHub Release 是否有新版本
+  版本号见 __version__；图形界面启动时会自动检查并支持一键下载新版。
 """
 import argparse
 import glob
@@ -29,9 +33,78 @@ import json
 import os
 import re
 import sys
+import urllib.request
 
 import cv2
 import numpy as np
+
+__version__ = "1.2.0"
+REPO = "fu5502/plate-renamer"
+RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % REPO
+RELEASE_PAGE = "https://github.com/%s/releases" % REPO
+
+
+def parse_version(text):
+    """把 'v1.2.3' / '1.2.3' 解析成可比较的元组。"""
+    nums = re.findall(r"\d+", text or "")
+    return tuple(int(n) for n in nums[:3]) or (0,)
+
+
+def check_update(timeout=10):
+    """查询 GitHub 最新 Release。
+
+    返回 {"ok":bool, "current":str, "latest":str, "newer":bool,
+          "page":str, "assets":[{"name","url","size"}], "message":str}
+    """
+    info = {
+        "ok": False, "current": __version__, "latest": None, "newer": False,
+        "page": RELEASE_PAGE, "assets": [], "message": "",
+    }
+    req = urllib.request.Request(RELEASE_API, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": "plate-renamer"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        info["message"] = "检查更新失败：%s" % e
+        return info
+
+    tag = data.get("tag_name") or ""
+    info["latest"] = tag.lstrip("v") or None
+    info["page"] = data.get("html_url") or RELEASE_PAGE
+    info["assets"] = [
+        {"name": a.get("name"), "url": a.get("browser_download_url"),
+         "size": a.get("size")}
+        for a in (data.get("assets") or []) if a.get("browser_download_url")
+    ]
+    info["ok"] = True
+    if info["latest"]:
+        info["newer"] = parse_version(info["latest"]) > parse_version(__version__)
+        info["message"] = ("发现新版 v%s（当前 v%s）" % (info["latest"], __version__)
+                           if info["newer"] else "已是最新版本 v%s" % __version__)
+    else:
+        info["message"] = "该仓库暂无发布版本"
+    return info
+
+
+def download_asset(url, dest_dir, progress=None, timeout=60):
+    """下载文件到 dest_dir，返回本地路径；progress(done, total) 可选回调。"""
+    os.makedirs(dest_dir, exist_ok=True)
+    name = os.path.basename(url.split("?")[0]) or "update.zip"
+    path = os.path.join(dest_dir, name)
+    req = urllib.request.Request(url, headers={"User-Agent": "plate-renamer"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(path, "wb") as f:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = resp.read(1024 * 256)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    return path
 
 
 def rd(path):
@@ -397,8 +470,22 @@ def cmd_rename(args):
         print("%s: %s -> %s%s" % (status, old, new, (" (%s)" % msg) if msg else ""))
 
 
+def cmd_update(args):
+    info = check_update()
+    print("当前版本：v%s" % info["current"])
+    print(info["message"])
+    if info["latest"]:
+        print("最新版本：v%s  %s" % (info["latest"], info["page"]))
+    for a in info["assets"]:
+        print("  可下载：%s (%.1f MB)  %s" % (
+            a["name"], (a["size"] or 0) / 1048576.0, a["url"]))
+    return 0 if info["ok"] else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description="车牌抽帧与改名工具")
+    ap.add_argument("--version", action="version",
+                    version="plate-renamer v%s" % __version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("extract")
@@ -425,6 +512,9 @@ def main():
     r.add_argument("--map", required=True)
     r.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的同名目标文件")
     r.set_defaults(func=cmd_rename)
+
+    u = sub.add_parser("update", help="检查 GitHub Release 是否有新版本")
+    u.set_defaults(func=cmd_update)
 
     args = ap.parse_args()
     args.func(args)

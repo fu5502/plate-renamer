@@ -28,7 +28,7 @@ WORK_DIR = os.path.join(tempfile.gettempdir(), "plate_tool_gui")
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("车牌识别改名")
+        root.title("车牌识别改名 v%s" % plate_tool.__version__)
         root.geometry("980x640")
         root.minsize(820, 520)
 
@@ -42,6 +42,7 @@ class App:
 
         self._build()
         self.root.after(100, self._poll)
+        self.root.after(1500, self._auto_check_update)
 
     # ---------- 界面 ----------
     def _build(self):
@@ -67,7 +68,8 @@ class App:
         self.btn_ext = ttk.Button(act, text="仅抽帧出图", command=self._start_extract)
         self.btn_ren = ttk.Button(act, text="按结果改名（不备份）", command=self._rename)
         self.btn_clear = ttk.Button(act, text="清空", command=self._clear)
-        for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear):
+        self.btn_upd = ttk.Button(act, text="检查更新", command=self._manual_check_update)
+        for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear, self.btn_upd):
             b.pack(side=tk.LEFT, padx=(0, 6))
         self.progress = ttk.Progressbar(act, mode="indeterminate", length=140)
         self.progress.pack(side=tk.RIGHT)
@@ -114,12 +116,92 @@ class App:
     def _set_busy(self, busy):
         self.busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
-        for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear):
+        for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear, self.btn_upd):
             b.configure(state=state)
         if busy:
             self.progress.start(12)
         else:
             self.progress.stop()
+
+    # ---------- 版本与更新 ----------
+    def _auto_check_update(self):
+        """启动后静默检查；有新版才提示。"""
+        threading.Thread(target=self._check_update, args=(False,), daemon=True).start()
+
+    def _manual_check_update(self):
+        if self.busy:
+            return
+        self._set_busy(True)
+        threading.Thread(target=self._check_update, args=(True,), daemon=True).start()
+
+    def _check_update(self, manual):
+        try:
+            info = plate_tool.check_update()
+        except Exception as e:  # noqa: BLE001
+            info = {"ok": False, "newer": False, "message": "检查更新失败：%s" % e,
+                    "current": plate_tool.__version__, "latest": None,
+                    "page": plate_tool.RELEASE_PAGE, "assets": []}
+        self.root.after(0, self._on_update_info, info, manual)
+
+    def _on_update_info(self, info, manual):
+        if manual:
+            self._set_busy(False)
+        if not info["ok"]:
+            if manual:
+                messagebox.showwarning("检查更新", info["message"])
+            return
+        if not info["newer"]:
+            if manual:
+                messagebox.showinfo("检查更新", info["message"])
+            return
+
+        assets = info.get("assets") or []
+        text = "%s\n\n是否下载新版？" % info["message"]
+        if not assets:
+            text = "%s\n\n该版本没有可下载的附件，将打开发布页面。" % info["message"]
+        if not messagebox.askyesno("发现新版本", text):
+            return
+        if not assets:
+            import webbrowser
+            webbrowser.open(info["page"])
+            return
+
+        pick = assets[0]
+        if len(assets) > 1:
+            names = [a["name"] for a in assets]
+            choice = simpledialog.askstring(
+                "选择下载文件", "可下载文件（输入序号）：\n%s" %
+                "\n".join("%d. %s (%.1f MB)" % (i + 1, a["name"], (a["size"] or 0) / 1048576.0)
+                          for i, a in enumerate(assets)),
+                initialvalue="1")
+            if choice is None:
+                return
+            try:
+                pick = assets[int(choice) - 1]
+            except (ValueError, IndexError):
+                pick = assets[0]
+
+        dest = filedialog.askdirectory(title="选择保存位置")
+        if not dest:
+            return
+        self._set_busy(True)
+        threading.Thread(target=self._download_update, args=(pick, dest), daemon=True).start()
+
+    def _download_update(self, asset, dest):
+        try:
+            self.msg.put(("log", "开始下载：%s" % asset["name"]))
+
+            def progress(done, total):
+                if total:
+                    self.msg.put(("log", "下载中 %.0f%%" % (done * 100.0 / total)))
+
+            path = plate_tool.download_asset(asset["url"], dest, progress)
+            self.msg.put(("log", "下载完成：%s" % path))
+            self.msg.put(("update_done", path))
+        except Exception as e:  # noqa: BLE001
+            self.msg.put(("error", "下载失败：%s" % e))
+        finally:
+            self.msg.put(("done", None))
 
     def _poll(self):
         try:
@@ -134,6 +216,10 @@ class App:
                 elif kind == "error":
                     self._set_busy(False)
                     messagebox.showerror("出错了", payload)
+                elif kind == "update_done":
+                    messagebox.showinfo(
+                        "下载完成",
+                        "新版已下载到：\n%s\n\n请关闭本程序后，用新文件夹替换旧程序目录。" % payload)
         except queue.Empty:
             pass
         self.root.after(100, self._poll)
@@ -296,7 +382,7 @@ class App:
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("ocr", "extract", "rename"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("ocr", "extract", "rename", "update", "--version", "-V"):
         sys.argv[0] = "plate_tool.py"
         plate_tool.main()
         return
