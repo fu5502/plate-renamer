@@ -38,7 +38,7 @@ import urllib.request
 import cv2
 import numpy as np
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 REPO = "fu5502/plate-renamer"
 RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASE_PAGE = "https://github.com/%s/releases" % REPO
@@ -441,7 +441,8 @@ def cmd_ocr(args):
     if args.auto_rename or args.auto_rename_all:
         src = args.input if os.path.isdir(args.input) else os.path.dirname(
             os.path.abspath(args.input))
-        report = auto_rename(src, results, include_low=args.auto_rename_all)
+        report = auto_rename(src, results, include_low=args.auto_rename_all,
+                             overwrite=True)
         for old, new, status, msg in report:
             print("%s: %s -> %s%s" % (status, old, new, (" (%s)" % msg) if msg else ""))
         ok = sum(1 for _, _, s, _ in report if s == "OK")

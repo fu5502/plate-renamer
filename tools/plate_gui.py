@@ -72,14 +72,14 @@ class App:
                         variable=self.multi_var).pack(side=tk.LEFT)
         ttk.Checkbutton(opt, text="保留车牌裁剪图（供人工复核）",
                         variable=self.crops_var).pack(side=tk.LEFT, padx=16)
-        ttk.Checkbutton(opt, text="识别完成后自动改名（不备份，仅改 OK 项）",
+        ttk.Checkbutton(opt, text="识别完成后自动改名（覆盖同名，不备份，仅改 OK 项）",
                         variable=self.auto_var).pack(side=tk.LEFT)
 
         act = ttk.Frame(self.root, padding=(10, 0, 10, 6))
         act.pack(fill=tk.X)
         self.btn_ocr = ttk.Button(act, text="识别车牌", command=self._start_ocr)
         self.btn_ext = ttk.Button(act, text="仅抽帧出图", command=self._start_extract)
-        self.btn_ren = ttk.Button(act, text="一键改名（不备份）", command=self._rename)
+        self.btn_ren = ttk.Button(act, text="一键改名（覆盖同名，不备份）", command=self._rename)
         self.btn_clear = ttk.Button(act, text="清空", command=self._clear)
         self.btn_upd = ttk.Button(act, text="检查更新", command=self._manual_check_update)
         for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear, self.btn_upd):
@@ -337,20 +337,23 @@ class App:
                 self.msg.put(("row", r))
 
             if auto:
-                self.msg.put(("log", "识别完成，开始自动改名（不备份）…"))
+                self.msg.put(("log", "已勾选自动改名：识别完成，开始改名（覆盖同名、不备份）…"))
                 report = []
                 groups = {}
                 for r in results:
                     groups.setdefault(self._dir_of(r["source"]), []).append(r)
                 for d, rs in groups.items():
-                    report += plate_tool.auto_rename(d, rs, include_low=False)
+                    report += plate_tool.auto_rename(d, rs, include_low=False,
+                                                     overwrite=True)
                 for old, new, status, msg in report:
                     self.msg.put(("log", "%s: %s → %s%s" % (
                         status, old, new, ("（%s）" % msg) if msg else "")))
                 self.msg.put(("renamed", results))
                 ok = sum(1 for _, _, s, _ in report if s == "OK")
-                self.msg.put(("summary", "自动改名完成：成功 %d 个，失败 %d 个" % (
-                    ok, len(report) - ok)))
+                covered = sum(1 for _, _, s, msg in report
+                              if s == "OK" and msg == "覆盖同名文件")
+                self.msg.put(("summary", "自动改名完成：成功 %d 个（其中覆盖同名 %d 个），失败 %d 个" % (
+                    ok, covered, len(report) - ok)))
 
             with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
                 json.dump(results, f, ensure_ascii=False, indent=2)
@@ -467,7 +470,7 @@ class App:
         done = {}
         total = 0
         for src, mapping in by_dir.items():
-            report = plate_tool.do_rename(src, mapping)
+            report = plate_tool.do_rename(src, mapping, overwrite=True)
             total += len(report)
             for old, new, status, msg in report:
                 done[old] = (status, new)
