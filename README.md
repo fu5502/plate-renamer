@@ -5,19 +5,28 @@
 
 ## 功能
 
-- **识别（ocr）**：抽帧 → 蓝色车牌区域检测 → 3 倍放大裁剪 → RapidOCR 识别 → 多帧投票，输出车牌、置信度、命中帧数
+- **识别（ocr）**：抽帧 → 车牌候选框检测（蓝牌/绿牌，阈值按画面自适应）→ 放大裁剪 → RapidOCR 识别 → 多帧投票，输出车牌、置信度、命中帧数；读不出时自动跳帧深扫直到读出
 - **抽帧（extract）**：只输出车牌裁剪图，供人工复核
 - **改名（rename）**：按车牌直接改名，**不做任何备份**
 - **图形界面**：表格展示结果，双击可手工改车牌，LOW 项提示人工确认
+- **版本与更新**：当前版本 `v1.2.0`，启动自动检查 GitHub Release，有新版弹窗提醒并可一键下载
 
 ## 目录结构
 
 ```
 tools/
-  plate_tool.py   # 核心：抽帧 / 车牌检测 / OCR / 改名（CLI）
+  plate_tool.py   # 核心：抽帧 / 车牌检测 / OCR / 改名 / 更新检查（CLI）
   plate_gui.py    # tkinter 图形界面，同时保留命令行直通
 plate-rename-video.skill   # 千问办公 skill 包（含 SKILL.md + 脚本）
 ```
+
+## 版本与更新（OTA）
+
+- 版本号定义在 `tools/plate_tool.py` 的 `__version__`，界面标题与 `--version` 均显示它
+- 更新源：GitHub Release（`https://github.com/fu5502/plate-renamer/releases`），无需登录
+- 图形界面启动 1.5 秒后静默检查，发现新版弹窗提醒，可选择下载文件与保存位置；下载后手动替换程序目录
+- 命令行：`python tools/plate_tool.py update` 打印当前版本、最新版本与可下载附件
+- 发版流程：改 `__version__` → 提交推送 → 重新打包 → 在 GitHub 发布同名 tag 的 Release 并上传 zip
 
 ## 运行环境
 
@@ -94,13 +103,15 @@ python tools/plate_gui.py
 
 ```bash
 pip install pyinstaller
-pyinstaller --noconsole --onedir --name plate-renamer \
+# 固定输出到 dist 并直接覆盖旧产物（-y）；若提示目录被占用，先结束 plate-renamer 进程
+pyinstaller --noconsole --onedir -y --name plate-renamer \
   --collect-all rapidocr_onnxruntime --collect-all onnxruntime --collect-all cv2 \
   --distpath dist tools/plate_gui.py
 ```
 
 产物为 `dist/plate-renamer/`，双击 `plate-renamer.exe` 即用，目标机器无需 Python、无需联网。
 分发时必须整个文件夹一起发（`_internal` 目录不可缺）。未签名 exe 首次运行会弹 SmartScreen 警告。
+发版时把该文件夹压成 zip 作为 GitHub Release 附件，程序即可通过「检查更新」下载到新版。
 
 ## 注意事项
 
