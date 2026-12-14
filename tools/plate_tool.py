@@ -38,7 +38,7 @@ import urllib.request
 import cv2
 import numpy as np
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 REPO = "fu5502/plate-renamer"
 RELEASE_API = "https://api.github.com/repos/%s/releases/latest" % REPO
 RELEASE_PAGE = "https://github.com/%s/releases" % REPO
@@ -438,6 +438,17 @@ def cmd_ocr(args):
     print("处理 %d 个，跳过（已命名）%d 个；result: %s" % (
         done, skipped, os.path.join(out, "result.json")))
 
+    if args.auto_rename or args.auto_rename_all:
+        src = args.input if os.path.isdir(args.input) else os.path.dirname(
+            os.path.abspath(args.input))
+        report = auto_rename(src, results, include_low=args.auto_rename_all)
+        for old, new, status, msg in report:
+            print("%s: %s -> %s%s" % (status, old, new, (" (%s)" % msg) if msg else ""))
+        ok = sum(1 for _, _, s, _ in report if s == "OK")
+        print("自动改名：成功 %d 个，失败 %d 个（不做备份）" % (ok, len(report) - ok))
+        with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
+            json.dump(results, f, ensure_ascii=False, indent=2)
+
 
 def do_rename(src, mapping, overwrite=False):
     """按 {旧名: 新名} 直接改名（不做备份）。
@@ -460,6 +471,43 @@ def do_rename(src, mapping, overwrite=False):
                 report.append((old, new, "OK", "覆盖同名文件" if existed else ""))
             except OSError as e:
                 report.append((old, new, "LOCKED", str(e)))
+    return report
+
+
+def auto_rename(src, results, include_low=False, overwrite=False):
+    """识别完成后一键改名：把 results 里有车牌的视频直接改名（不做备份）。
+
+    include_low=False 时只改判定为 OK 的，LOW / 未识别 / 已命名的保持原样并标记原因。
+    结果写回每个条目的 rename_status 字段，返回 do_rename 的报告。
+    """
+    mapping = {}
+    for r in results:
+        plate = (r.get("plate") or "").strip()
+        if r.get("action") == "skip_named":
+            r["rename_status"] = "SKIP_NAMED"
+            continue
+        if not plate:
+            r["rename_status"] = "NO_PLATE"
+            continue
+        if r.get("low_confidence") and not include_low:
+            r["rename_status"] = "HOLD_LOW"
+            continue
+        new = plate + ".mp4"
+        if new == r["source"]:
+            r["rename_status"] = "SAME"
+            continue
+        mapping[r["source"]] = new
+
+    report = do_rename(src, mapping, overwrite)
+    status_by_old = {old: (status, msg) for old, _new, status, msg in report}
+    for r in results:
+        if r["source"] in status_by_old:
+            status, msg = status_by_old[r["source"]]
+            r["rename_status"] = status
+            if msg:
+                r["rename_message"] = msg
+            if status == "OK":
+                r["renamed_to"] = mapping[r["source"]]
     return report
 
 
@@ -505,6 +553,10 @@ def main():
                    help="文件名已是车牌的视频：skip=跳过（默认），replace=重新识别并替换")
     o.add_argument("--no-deep", action="store_true",
                    help="常规帧读不出车牌时不做跳帧深扫（默认会一直跳帧直到读出）")
+    o.add_argument("--auto-rename", action="store_true",
+                   help="识别完成后自动改名（不做备份）；仅改判定为 OK 的，LOW/未识别保持原样")
+    o.add_argument("--auto-rename-all", action="store_true",
+                   help="识别完成后自动改名，包含 LOW 置信度的结果（风险更高）")
     o.set_defaults(func=cmd_ocr)
 
     r = sub.add_parser("rename")
