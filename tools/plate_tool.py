@@ -20,7 +20,7 @@ ocr:
   依赖：pip install rapidocr-onnxruntime（onnxruntime 目前无 Python 3.14 wheel，需 3.12 等版本）。
 
 rename:
-  map.json 形如 {"原文件名.mp4": "鄂AB173F.mp4", ...}
+  map.json 形如 {"原文件名.mp4": "鄂A123344.mp4", ...}
   直接改名，不做任何备份（避免占用空间）；已存在同名目标则跳过并报告，文件被占用则报告 LOCKED。
 """
 import argparse
