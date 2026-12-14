@@ -54,8 +54,9 @@ class App:
         top = ttk.Frame(self.root, padding=(10, 10, 10, 4))
         top.pack(fill=tk.X)
         ttk.Label(top, text="视频路径：").pack(side=tk.LEFT)
-        ttk.Entry(top, textvariable=self.path_var).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        path_entry = ttk.Entry(top, textvariable=self.path_var)
+        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        path_entry.bind("<Return>", lambda _e: self._reload_from_path())
         ttk.Button(top, text="选择文件夹", command=self._pick_dir).pack(side=tk.LEFT)
         ttk.Button(top, text="批量添加视频", command=self._pick_files).pack(
             side=tk.LEFT, padx=(6, 0))
@@ -101,7 +102,7 @@ class App:
         self.table.tag_configure("ok", foreground="#1a7f37")
         self.table.pack(fill=tk.BOTH, expand=True, padx=10)
         self.table.bind("<Double-1>", self._edit_plate)
-        ttk.Label(self.root, text="提示：双击某行可手动修改车牌；标 LOW 的行建议先人工确认再改名。",
+        ttk.Label(self.root, text="提示：选文件夹或批量添加后视频直接列出；点“识别车牌”后逐条刷新结果。双击可改车牌，LOW 项建议人工确认。",
                   padding=(10, 2)).pack(fill=tk.X)
 
         self.log = tk.Text(self.root, height=8, wrap=tk.NONE)
@@ -109,10 +110,20 @@ class App:
         self.log.configure(state=tk.DISABLED)
 
     # ---------- 基础操作 ----------
+    def _reload_from_path(self):
+        """手动输入路径后按回车：立即把该目录的视频铺进工作区。"""
+        path = self.path_var.get().strip().strip('"')
+        if not path or not os.path.isdir(path):
+            return
+        self._clear_rows()
+        n = self._load_videos()
+        self._log("已加载 %d 个视频到工作区：%s" % (n, path))
+
     def _pick_dir(self):
         d = filedialog.askdirectory(title="选择视频文件夹")
         if d:
             self.path_var.set(d)
+            self._reload_from_path()
 
     def _pick_files(self):
         """批量添加视频（可多选，支持多次追加）。"""
@@ -127,12 +138,37 @@ class App:
                 self.files.append(p)
                 added += 1
         self._refresh_count()
-        self._log("批量添加 %d 个视频，列表共 %d 个" % (added, len(self.files)))
+        n = self._load_videos()
+        self._log("批量添加 %d 个视频，列表共 %d 个，工作区共 %d 行" % (
+            added, len(self.files), n))
 
     def _clear_files(self):
         self.files = []
+        self.path_by_name = {}
+        self._clear_rows()
         self._refresh_count()
-        self._log("已清空批量列表")
+        self._log("已清空批量列表和工作区")
+
+    def _load_videos(self):
+        """把当前来源的视频直接铺进工作区，先显示文件名，等识别后再逐条填结果。"""
+        if self.files:
+            paths = list(self.files)
+        else:
+            path = self.path_var.get().strip().strip('"')
+            if not path or not os.path.isdir(path):
+                return 0
+            paths = plate_tool.list_targets(path, include_named=True)
+        if not paths:
+            return 0
+        self.path_by_name = {os.path.basename(p): p for p in paths}
+        for p in paths:
+            name = os.path.basename(p)
+            if name in self.row_by_source:
+                continue
+            item = self.table.insert("", tk.END, values=(
+                name, "", "-", "0/0", "待识别"))
+            self.row_by_source[name] = item
+        return len(self.table.get_children())
 
     def _refresh_count(self):
         self.count_label.configure(
@@ -297,7 +333,12 @@ class App:
         if not got or self.busy:
             return
         targets, skipped = got
-        self._clear_rows()
+        if not self.table.get_children():
+            self._load_videos()
+        for item in self.table.get_children():
+            vals = list(self.table.item(item, "values"))
+            self.table.item(item, values=(vals[0], "", "-", "0/0", "识别中"),
+                            tags=())
         self._set_busy(True)
         multi = self.multi_var.get()
         keep = self.crops_var.get()
@@ -389,6 +430,7 @@ class App:
 
     # ---------- 表格 ----------
     def _add_row(self, r):
+        """识别结果落到工作区已有行；没有对应行时补一行。"""
         plate = r["plate"] or ""
         conf = "-" if r["confidence"] is None else "%.3f" % r["confidence"]
         if r.get("action") == "skip_named":
@@ -397,11 +439,15 @@ class App:
             flag = "未识别"
         else:
             flag = "LOW" if r["low_confidence"] else "OK"
-        item = self.table.insert("", tk.END, values=(
-            r["source"], plate, conf,
-            "%d/%d" % (r["frames_hit"], r["frames_read"]), flag),
-            tags=("low" if flag in ("LOW", "未识别") else "ok",))
-        self.row_by_source[r["source"]] = item
+        values = (r["source"], plate, conf,
+                  "%d/%d" % (r["frames_hit"], r["frames_read"]), flag)
+        tags = ("low" if flag in ("LOW", "未识别") else "ok",)
+        item = self.row_by_source.get(r["source"])
+        if item and item in self.table.get_children():
+            self.table.item(item, values=values, tags=tags)
+        else:
+            item = self.table.insert("", tk.END, values=values, tags=tags)
+            self.row_by_source[r["source"]] = item
 
     def _apply_rename_results(self, results):
         """把自动改名的结果刷新到表格。"""
