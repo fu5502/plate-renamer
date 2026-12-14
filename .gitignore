@@ -1,0 +1,20 @@
+# 视频素材（按车牌命名的原始视频，不上传）
+202612/
+*.mp4
+
+# PyInstaller 打包产物（体积大，需要时自行打包）
+dist/
+build/
+*.spec
+
+# 运行中间产物
+_plate_crops/
+_plate_ocr/
+__pycache__/
+*.pyc
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

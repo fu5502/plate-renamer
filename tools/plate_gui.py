@@ -1,0 +1,309 @@
+# -*- coding: utf-8 -*-
+"""车牌识别改名 · 图形界面（免安装版入口）。
+
+功能：
+  1. 识别（OCR）：抽帧 → 车牌定位 → RapidOCR 离线识别 → 输出车牌与置信度
+  2. 抽帧（extract）：只出车牌裁剪图，供人工复核
+  3. 改名（rename）：按表格里的车牌直接改名，**不做任何备份**
+
+命令行直通（保留原 CLI 能力）：
+  plate_gui.exe ocr <目录> [--multi] ...
+  不带参数时启动图形界面。
+"""
+import json
+import os
+import queue
+import sys
+import tempfile
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import plate_tool  # noqa: E402
+
+WORK_DIR = os.path.join(tempfile.gettempdir(), "plate_tool_gui")
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("车牌识别改名")
+        root.geometry("980x640")
+        root.minsize(820, 520)
+
+        self.engine = None
+        self.busy = False
+        self.msg = queue.Queue()
+
+        self.path_var = tk.StringVar()
+        self.multi_var = tk.BooleanVar(value=False)
+        self.crops_var = tk.BooleanVar(value=False)
+
+        self._build()
+        self.root.after(100, self._poll)
+
+    # ---------- 界面 ----------
+    def _build(self):
+        top = ttk.Frame(self.root, padding=(10, 10, 10, 4))
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="视频路径：").pack(side=tk.LEFT)
+        ttk.Entry(top, textvariable=self.path_var).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        ttk.Button(top, text="选择文件夹", command=self._pick_dir).pack(side=tk.LEFT)
+        ttk.Button(top, text="选择视频", command=self._pick_file).pack(
+            side=tk.LEFT, padx=(6, 0))
+
+        opt = ttk.Frame(self.root, padding=(10, 0, 10, 6))
+        opt.pack(fill=tk.X)
+        ttk.Checkbutton(opt, text="多帧复核（首帧+多位置帧+尾帧投票，更准但更慢）",
+                        variable=self.multi_var).pack(side=tk.LEFT)
+        ttk.Checkbutton(opt, text="保留车牌裁剪图（供人工复核）",
+                        variable=self.crops_var).pack(side=tk.LEFT, padx=16)
+
+        act = ttk.Frame(self.root, padding=(10, 0, 10, 6))
+        act.pack(fill=tk.X)
+        self.btn_ocr = ttk.Button(act, text="识别车牌", command=self._start_ocr)
+        self.btn_ext = ttk.Button(act, text="仅抽帧出图", command=self._start_extract)
+        self.btn_ren = ttk.Button(act, text="按结果改名（不备份）", command=self._rename)
+        self.btn_clear = ttk.Button(act, text="清空", command=self._clear)
+        for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear):
+            b.pack(side=tk.LEFT, padx=(0, 6))
+        self.progress = ttk.Progressbar(act, mode="indeterminate", length=140)
+        self.progress.pack(side=tk.RIGHT)
+
+        cols = ("file", "plate", "conf", "hits", "flag")
+        self.table = ttk.Treeview(self.root, columns=cols, show="headings", height=14)
+        for key, text, width, anchor in (
+                ("file", "文件名", 360, tk.W),
+                ("plate", "车牌", 150, tk.CENTER),
+                ("conf", "置信度", 90, tk.CENTER),
+                ("hits", "命中帧", 90, tk.CENTER),
+                ("flag", "判定", 90, tk.CENTER)):
+            self.table.heading(key, text=text)
+            self.table.column(key, width=width, anchor=anchor)
+        self.table.tag_configure("low", foreground="#b34700")
+        self.table.tag_configure("ok", foreground="#1a7f37")
+        self.table.pack(fill=tk.BOTH, expand=True, padx=10)
+        self.table.bind("<Double-1>", self._edit_plate)
+        ttk.Label(self.root, text="提示：双击某行可手动修改车牌；标 LOW 的行建议先人工确认再改名。",
+                  padding=(10, 2)).pack(fill=tk.X)
+
+        self.log = tk.Text(self.root, height=8, wrap=tk.NONE)
+        self.log.pack(fill=tk.X, padx=10, pady=(0, 10))
+        self.log.configure(state=tk.DISABLED)
+
+    # ---------- 基础操作 ----------
+    def _pick_dir(self):
+        d = filedialog.askdirectory(title="选择视频文件夹")
+        if d:
+            self.path_var.set(d)
+
+    def _pick_file(self):
+        f = filedialog.askopenfilename(title="选择视频",
+                                       filetypes=[("视频", "*.mp4"), ("所有文件", "*.*")])
+        if f:
+            self.path_var.set(f)
+
+    def _log(self, text):
+        self.log.configure(state=tk.NORMAL)
+        self.log.insert(tk.END, text + "\n")
+        self.log.see(tk.END)
+        self.log.configure(state=tk.DISABLED)
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        state = tk.DISABLED if busy else tk.NORMAL
+        for b in (self.btn_ocr, self.btn_ext, self.btn_ren, self.btn_clear):
+            b.configure(state=state)
+        if busy:
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.msg.get_nowait()
+                if kind == "log":
+                    self._log(payload)
+                elif kind == "row":
+                    self._add_row(payload)
+                elif kind == "done":
+                    self._set_busy(False)
+                elif kind == "error":
+                    self._set_busy(False)
+                    messagebox.showerror("出错了", payload)
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def _targets(self):
+        path = self.path_var.get().strip().strip('"')
+        if not path:
+            messagebox.showwarning("提示", "请先选择视频文件夹或视频文件")
+            return None
+        targets = plate_tool.list_targets(path)
+        if not targets:
+            messagebox.showwarning("提示", "该路径下没有找到 .mp4 视频")
+            return None
+        return targets
+
+    def _src_dir(self):
+        path = self.path_var.get().strip().strip('"')
+        return path if os.path.isdir(path) else os.path.dirname(os.path.abspath(path))
+
+    # ---------- 识别 / 抽帧 ----------
+    def _start_ocr(self):
+        targets = self._targets()
+        if not targets or self.busy:
+            return
+        self._clear_rows()
+        self._set_busy(True)
+        multi = self.multi_var.get()
+        keep = self.crops_var.get()
+        threading.Thread(target=self._work_ocr, args=(targets, multi, keep),
+                         daemon=True).start()
+
+    def _work_ocr(self, targets, multi, keep):
+        try:
+            if self.engine is None:
+                self.msg.put(("log", "正在加载 OCR 模型…"))
+                self.engine = plate_tool.load_engine()
+            out = os.path.join(WORK_DIR, "ocr")
+            os.makedirs(out, exist_ok=True)
+            crops_dir = os.path.join(out, "crops") if keep else None
+            if crops_dir:
+                os.makedirs(crops_dir, exist_ok=True)
+
+            results = []
+            for idx, path in enumerate(targets):
+                self.msg.put(("log", "识别中：%s" % os.path.basename(path)))
+                r = plate_tool.scan_video(self.engine, path, multi, crops_dir, idx)
+                results.append(r)
+                self.msg.put(("row", r))
+
+            with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
+                json.dump(results, f, ensure_ascii=False, indent=2)
+            self.msg.put(("log", "完成，结果已保存：%s" % os.path.join(out, "result.json")))
+            if crops_dir:
+                self.msg.put(("log", "车牌裁剪图：%s" % crops_dir))
+        except Exception as e:  # noqa: BLE001
+            self.msg.put(("error", str(e)))
+        finally:
+            self.msg.put(("done", None))
+
+    def _start_extract(self):
+        targets = self._targets()
+        if not targets or self.busy:
+            return
+        self._set_busy(True)
+        multi = self.multi_var.get()
+        threading.Thread(target=self._work_extract, args=(targets, multi),
+                         daemon=True).start()
+
+    def _work_extract(self, targets, multi):
+        try:
+            out = os.path.join(WORK_DIR, "crops_only")
+            self.msg.put(("log", "抽帧中，共 %d 个视频…" % len(targets)))
+            manifest = plate_tool.extract_crops(targets, out, multi)
+            self.msg.put(("log", "完成，共 %d 张裁剪图：%s" % (
+                len(manifest), os.path.join(out, "crops"))))
+        except Exception as e:  # noqa: BLE001
+            self.msg.put(("error", str(e)))
+        finally:
+            self.msg.put(("done", None))
+
+    # ---------- 表格 ----------
+    def _add_row(self, r):
+        plate = r["plate"] or ""
+        conf = "-" if r["confidence"] is None else "%.3f" % r["confidence"]
+        flag = "LOW" if r["low_confidence"] else "OK"
+        if not plate:
+            flag = "未识别"
+        self.table.insert("", tk.END, values=(
+            r["source"], plate, conf,
+            "%d/%d" % (r["frames_hit"], r["frames_read"]), flag),
+            tags=("low" if flag in ("LOW", "未识别") else "ok",))
+
+    def _clear_rows(self):
+        for i in self.table.get_children():
+            self.table.delete(i)
+
+    def _clear(self):
+        self._clear_rows()
+        self.log.configure(state=tk.NORMAL)
+        self.log.delete("1.0", tk.END)
+        self.log.configure(state=tk.DISABLED)
+
+    def _edit_plate(self, _event):
+        item = self.table.focus()
+        if not item:
+            return
+        vals = list(self.table.item(item, "values"))
+        new = simpledialog.askstring("修改车牌", "车牌号（不含 .mp4）：",
+                                     initialvalue=vals[1])
+        if new is None:
+            return
+        vals[1] = new.strip().upper()
+        vals[4] = "人工确认"
+        self.table.item(item, values=vals, tags=("ok",))
+
+    # ---------- 改名 ----------
+    def _rename(self):
+        if self.busy:
+            return
+        mapping = {}
+        for item in self.table.get_children():
+            file, plate = self.table.item(item, "values")[:2]
+            plate = (plate or "").strip()
+            if not plate:
+                continue
+            new = plate + ".mp4"
+            if new != file:
+                mapping[file] = new
+        if not mapping:
+            messagebox.showinfo("提示", "没有需要改名的文件（表格为空或车牌未填）")
+            return
+
+        preview = "\n".join("%s  →  %s" % (o, n) for o, n in list(mapping.items())[:15])
+        if len(mapping) > 15:
+            preview += "\n… 共 %d 个" % len(mapping)
+        if not messagebox.askyesno("确认改名",
+                                   "将直接改名，不做任何备份：\n\n%s\n\n确认继续？" % preview):
+            return
+
+        src = self._src_dir()
+        report = plate_tool.do_rename(src, mapping)
+        done = {}
+        for old, new, status, msg in report:
+            done[old] = status
+            self._log("%s: %s → %s%s" % (status, old, new, ("（%s）" % msg) if msg else ""))
+
+        for item in self.table.get_children():
+            vals = list(self.table.item(item, "values"))
+            status = done.get(vals[0])
+            if status == "OK":
+                vals[0] = mapping[vals[0]]
+                vals[4] = "已改名"
+            elif status:
+                vals[4] = status
+            self.table.item(item, values=vals)
+
+        ok = sum(1 for _, _, s, _ in report if s == "OK")
+        messagebox.showinfo("改名完成", "成功 %d 个，失败 %d 个（详见下方日志）" % (
+            ok, len(report) - ok))
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("ocr", "extract", "rename"):
+        sys.argv[0] = "plate_tool.py"
+        plate_tool.main()
+        return
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
