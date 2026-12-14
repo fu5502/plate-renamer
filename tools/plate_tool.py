@@ -43,33 +43,69 @@ def wr(path, img):
     cv2.imencode(".jpg", img)[1].tofile(path)
 
 
-def find_plate(img):
-    """返回最像车牌的蓝色矩形 (x, y, w, h)，找不到返回 None。"""
+PLATE_NAME_PAT = re.compile(r"^[\u4e00-\u9fa5][A-Z][A-Z0-9]{5,6}$")
+
+
+def is_plate_named(path):
+    """文件名（不含扩展名）本身就是一个车牌号。"""
+    return bool(PLATE_NAME_PAT.match(os.path.splitext(os.path.basename(path))[0].upper()))
+
+
+def find_plates(img, top=6):
+    """返回最像车牌的候选框列表 [(x, y, w, h), ...]，按面积从大到小；找不到返回空列表。
+
+    阈值按画面尺寸自适应（竖屏视频里车牌可能只占画面宽度 10% 左右），
+    同时匹配蓝牌与新能源绿牌。
+    """
+    H, W = img.shape[:2]
+    min_w = max(20, int(W * 0.03))
+    min_h = max(8, int(H * 0.008))
+    min_area = max(300, int(W * H * 0.0002))
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (100, 80, 60), (130, 255, 255))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 25), np.uint8))
+    blue = cv2.inRange(hsv, (100, 80, 60), (130, 255, 255))
+    green = cv2.inRange(hsv, (35, 60, 60), (90, 255, 255))
+    mask = cv2.bitwise_or(blue, green)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 15), np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    best = None
+    boxes = []
     for c in contours:
         x, y, w, h = cv2.boundingRect(c)
-        if w < 60 or h < 18:
+        if w < min_w or h < min_h or w * h < min_area:
             continue
         ratio = w / float(h)
-        if 2.0 < ratio < 6.5 and w * h > 3000 and (best is None or w * h > best[2] * best[3]):
-            best = (x, y, w, h)
-    return best
+        if 2.0 < ratio < 7.5:
+            boxes.append((x, y, w, h))
+    boxes.sort(key=lambda b: -b[2] * b[3])
+    return boxes[:top]
+
+
+def find_plate(img):
+    """返回最像车牌的矩形 (x, y, w, h)，找不到返回 None。"""
+    boxes = find_plates(img, top=1)
+    return boxes[0] if boxes else None
+
+
+def crop_box(img, box, min_width=320, max_scale=5):
+    """按给定框裁剪并放大，保证放大后宽度不小于 min_width。"""
+    h, w = img.shape[:2]
+    x, y, bw, bh = box
+    pad_x = int(bw * 0.25)
+    pad_y = int(bh * 0.35)
+    crop = img[max(0, y - pad_y):min(h, y + bh + pad_y),
+               max(0, x - pad_x):min(w, x + bw + pad_x)]
+    if crop.size == 0:
+        return None
+    scale = min(max_scale, max(1.0, min_width / float(crop.shape[1])))
+    return cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
 
 
 def crop_plate(img, scale=3):
     """按检测框裁剪并放大；未检测到时返回 None。"""
-    h, w = img.shape[:2]
     box = find_plate(img)
     if box is None:
         return None
-    x, y, bw, bh = box
-    pad = int(bw * 0.25)
-    crop = img[max(0, y - pad):min(h, y + bh + pad), max(0, x - pad):min(w, x + bw + pad)]
-    return cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return crop_box(img, box)
+
 
 
 def frame_positions(total, multi):
@@ -86,12 +122,20 @@ def frame_positions(total, multi):
     ]
 
 
-def list_targets(path):
+def list_targets(path, include_named=False):
+    """列出待处理的 .mp4。
+
+    默认跳过文件名已经是车牌号的视频（include_named=True 时全部返回）。
+    """
     if os.path.isdir(path):
-        return sorted(glob.glob(os.path.join(path, "*.mp4")))
-    if os.path.isfile(path):
-        return [path]
-    return []
+        files = sorted(glob.glob(os.path.join(path, "*.mp4")))
+    elif os.path.isfile(path):
+        files = [path]
+    else:
+        return []
+    if include_named:
+        return files
+    return [p for p in files if not is_plate_named(p)]
 
 
 def extract_crops(targets, out, multi=False):
@@ -130,16 +174,16 @@ def extract_crops(targets, out, multi=False):
 
 
 def cmd_extract(args):
-    targets = list_targets(args.input)
+    targets = list_targets(args.input, args.all)
     if not targets:
-        sys.exit("no mp4 found: %s" % args.input)
+        sys.exit("no mp4 found: %s（已命名的视频默认跳过，加 --all 可全部处理）" % args.input)
 
     out = args.out or os.path.join(os.getcwd(), "_plate_crops")
     manifest = extract_crops(targets, out, args.multi)
     print("manifest: %s (%d crops)" % (os.path.join(out, "manifest.json"), len(manifest)))
 
 
-PLATE_PAT = re.compile(r"[\u4e00-\u9fa5][A-Z][A-Z0-9]{4,6}")
+PLATE_PAT = re.compile(r"[\u4e00-\u9fa5][A-Z][A-Z0-9]{5,6}")  # 7 位普通牌 / 8 位新能源牌
 
 
 def load_engine():
@@ -181,27 +225,86 @@ def vote(detail):
     return plate, round(conf, 4), low
 
 
-def scan_video(engine, path, multi=False, crops_dir=None, idx=0):
-    """对单个视频抽帧识别，返回 {source, plate, confidence, frames_read, frames_hit, low_confidence, detail}。"""
+def read_frame(engine, frame, crops_dir=None, crop_name=None):
+    """识别一帧：依次尝试各候选车牌框裁剪，最后回退整帧放大。
+
+    返回 (车牌, 置信度, 模式)；都读不出时车牌为 None。
+    开启 crops_dir 时，识别失败的帧也会保存最大的候选框，便于人工复核。
+    """
+    boxes = find_plates(frame)
+    first_crop = None
+    for box in boxes:
+        crop = crop_box(frame, box)
+        if crop is None:
+            continue
+        if first_crop is None:
+            first_crop = crop
+        plate, score = read_plate(engine, crop)
+        if plate:
+            if crops_dir and crop_name:
+                wr(os.path.join(crops_dir, crop_name), crop)
+            return plate, score, "crop"
+    # 候选框都没读出：回退整帧放大（竖屏远景车牌很小，整帧放大后更易读出）
+    h, w = frame.shape[:2]
+    if w < 1600:
+        big = cv2.resize(frame, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        plate, score = read_plate(engine, big)
+        if plate:
+            return plate, score, "full"
+    plate, score = read_plate(engine, frame)
+    if not plate and crops_dir and crop_name and first_crop is not None:
+        wr(os.path.join(crops_dir, crop_name.replace(".jpg", "_cand.jpg")), first_crop)
+    return plate, score, "full"
+
+
+def scan_video(engine, path, multi=False, crops_dir=None, idx=0, deep=True,
+               deep_max=90):
+    """对单个视频抽帧识别。
+
+    deep=True 时，若常规位置（首帧或多帧）一个车牌都没读出，会继续按固定步长
+    跳帧扫描，直到读出车牌为止（最多 deep_max 帧）。
+    """
     name = os.path.basename(path)
     cap = cv2.VideoCapture(path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     detail = []
-    for tag, pos in frame_positions(total, multi):
+    tried = set()
+
+    def probe(tag, pos):
+        pos = max(0, min(total - 1, pos))
+        if pos in tried:
+            return
+        tried.add(pos)
         cap.set(cv2.CAP_PROP_POS_FRAMES, pos)
         ok, frame = cap.read()
         if not ok:
-            continue
-        crop = crop_plate(frame)
-        plate, score = read_plate(engine, crop if crop is not None else frame)
-        if crops_dir and crop is not None:
-            wr(os.path.join(crops_dir, "%03d_%s.jpg" % (idx, tag)), crop)
+            return
+        plate, score, mode = read_frame(
+            engine, frame, crops_dir, "%03d_%s.jpg" % (idx, tag))
         detail.append({
             "frame": tag,
-            "mode": "crop" if crop is not None else "full",
+            "frame_index": pos,
+            "mode": mode,
             "plate": plate,
             "score": round(score, 4) if plate else None,
         })
+
+    for tag, pos in frame_positions(total, multi):
+        probe(tag, pos)
+
+    def hits():
+        return sum(1 for d in detail if d["plate"])
+
+    # 跳帧深扫：没读出车牌时一直扫到读出为止；已读出但帧数不足时继续补帧交叉验证。
+    # 命中 4 帧即停，最多扫 deep_max 帧。
+    if deep and total > 0 and hits() < 4:
+        step = max(1, total // 60)
+        scanned = 0
+        for pos in range(0, total, step):
+            if scanned >= deep_max or hits() >= 4:
+                break
+            probe("deep%d" % pos, pos)
+            scanned += 1
     cap.release()
 
     plate, conf, low = vote(detail)
@@ -212,13 +315,16 @@ def scan_video(engine, path, multi=False, crops_dir=None, idx=0):
         "frames_read": len(detail),
         "frames_hit": sum(1 for d in detail if d["plate"]),
         "low_confidence": low,
+        "deep_scanned": any(d["frame"].startswith("deep") for d in detail),
         "detail": detail,
     }
 
 
 def cmd_ocr(args):
-    targets = list_targets(args.input)
-    if not targets:
+    named_mode = getattr(args, "named", "skip")
+    include_named = named_mode == "replace" or args.all
+    all_files = list_targets(args.input, include_named=True)
+    if not all_files:
         sys.exit("no mp4 found: %s" % args.input)
 
     out = args.out or os.path.join(os.getcwd(), "_plate_ocr")
@@ -229,33 +335,56 @@ def cmd_ocr(args):
 
     engine = load_engine()
     results = []
-    for idx, path in enumerate(targets):
-        r = scan_video(engine, path, args.multi, crops_dir, idx)
+    for idx, path in enumerate(all_files):
+        name = os.path.basename(path)
+        named = is_plate_named(path)
+        if named and not include_named:
+            results.append({
+                "source": name, "plate": None, "confidence": None,
+                "frames_read": 0, "frames_hit": 0, "low_confidence": False,
+                "action": "skip_named", "detail": [],
+            })
+            print("%-40s 跳过（文件名已是车牌）" % name)
+            continue
+
+        r = scan_video(engine, path, args.multi, crops_dir, idx, deep=not args.no_deep)
+        r["action"] = "replace" if named else "process"
         results.append(r)
-        print("%-40s %s  conf=%s  hits=%d/%d  %s" % (
+        print("%-40s %s  conf=%s  hits=%d/%d  %s%s%s" % (
             r["source"], r["plate"] or "未识别",
             r["confidence"] if r["confidence"] is not None else "-",
-            r["frames_hit"], r["frames_read"], "LOW" if r["low_confidence"] else "OK"))
+            r["frames_hit"], r["frames_read"],
+            "LOW" if r["low_confidence"] else "OK",
+            "  [跳帧深扫]" if r.get("deep_scanned") else "",
+            "  [已命名→重识别]" if named else ""))
 
     with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
-    print("result: %s" % os.path.join(out, "result.json"))
+    done = sum(1 for r in results if r["action"] != "skip_named")
+    skipped = sum(1 for r in results if r["action"] == "skip_named")
+    print("处理 %d 个，跳过（已命名）%d 个；result: %s" % (
+        done, skipped, os.path.join(out, "result.json")))
 
 
-def do_rename(src, mapping):
-    """按 {旧名: 新名} 直接改名（不做备份）。返回 [(旧名, 新名, 状态, 说明)]。"""
+def do_rename(src, mapping, overwrite=False):
+    """按 {旧名: 新名} 直接改名（不做备份）。
+
+    overwrite=True 时允许覆盖已存在的同名目标（用于“已命名视频重新识别后替换”）。
+    返回 [(旧名, 新名, 状态, 说明)]。
+    """
     report = []
     for old, new in mapping.items():
         old_p = os.path.join(src, old)
         new_p = os.path.join(src, new)
+        existed = os.path.exists(new_p)
         if not os.path.exists(old_p):
             report.append((old, new, "MISSING", "源文件不存在"))
-        elif os.path.exists(new_p):
+        elif existed and not overwrite:
             report.append((old, new, "SKIP", "目标已存在"))
         else:
             try:
                 os.replace(old_p, new_p)
-                report.append((old, new, "OK", ""))
+                report.append((old, new, "OK", "覆盖同名文件" if existed else ""))
             except OSError as e:
                 report.append((old, new, "LOCKED", str(e)))
     return report
@@ -264,7 +393,7 @@ def do_rename(src, mapping):
 def cmd_rename(args):
     with open(args.map, "r", encoding="utf-8-sig") as f:
         mapping = json.load(f)
-    for old, new, status, msg in do_rename(args.input, mapping):
+    for old, new, status, msg in do_rename(args.input, mapping, args.overwrite):
         print("%s: %s -> %s%s" % (status, old, new, (" (%s)" % msg) if msg else ""))
 
 
@@ -276,6 +405,7 @@ def main():
     e.add_argument("input")
     e.add_argument("--multi", action="store_true", help="抽首帧+多位置帧+尾帧")
     e.add_argument("--out")
+    e.add_argument("--all", action="store_true", help="连文件名已是车牌的视频也处理（默认跳过）")
     e.set_defaults(func=cmd_extract)
 
     o = sub.add_parser("ocr")
@@ -283,11 +413,17 @@ def main():
     o.add_argument("--multi", action="store_true", help="抽首帧+多位置帧+尾帧并投票")
     o.add_argument("--out")
     o.add_argument("--keep-crops", action="store_true", help="同时保存车牌裁剪图供人工复核")
+    o.add_argument("--all", action="store_true", help="连文件名已是车牌的视频也处理（等同 --named replace）")
+    o.add_argument("--named", choices=("skip", "replace"), default="skip",
+                   help="文件名已是车牌的视频：skip=跳过（默认），replace=重新识别并替换")
+    o.add_argument("--no-deep", action="store_true",
+                   help="常规帧读不出车牌时不做跳帧深扫（默认会一直跳帧直到读出）")
     o.set_defaults(func=cmd_ocr)
 
     r = sub.add_parser("rename")
     r.add_argument("input")
     r.add_argument("--map", required=True)
+    r.add_argument("--overwrite", action="store_true", help="允许覆盖已存在的同名目标文件")
     r.set_defaults(func=cmd_rename)
 
     args = ap.parse_args()

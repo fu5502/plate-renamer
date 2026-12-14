@@ -10,6 +10,7 @@ build/
 # 运行中间产物
 _plate_crops/
 _plate_ocr/
+_dbg_frames/
 __pycache__/
 *.pyc
 

@@ -31,17 +31,20 @@ pip install opencv-python rapidocr-onnxruntime
 ## 命令行用法
 
 ```bash
-# 首帧识别
+# 首帧识别（读不出会自动跳帧深扫，直到读出车牌）
 python tools/plate_tool.py ocr <视频目录或文件> [--out <目录>] [--keep-crops]
 
 # 多帧复核（首帧 + 15%/30%/50%/70%/85% + 尾帧投票）
 python tools/plate_tool.py ocr <视频目录> --multi --out <目录>
 
+# 已命名的视频也重新识别并替换（默认跳过）
+python tools/plate_tool.py ocr <视频目录> --named replace
+
 # 只抽帧出图
 python tools/plate_tool.py extract <视频目录> [--multi] [--out <目录>]
 
 # 按映射改名（不备份）
-python tools/plate_tool.py rename <视频目录> --map map.json
+python tools/plate_tool.py rename <视频目录> --map map.json [--overwrite]
 ```
 
 `map.json` 形如：
@@ -58,6 +61,24 @@ python tools/plate_gui.py
 
 界面操作：选择文件夹或视频 → 「识别车牌」→ 双击行可手工修改车牌 → 「按结果改名（不备份）」。
 识别结果与裁剪图写入系统临时目录 `Temp\plate_tool_gui`，不污染视频目录。
+
+## 识别策略
+
+- 每帧依次尝试多个候选车牌框（蓝牌 + 新能源绿牌，阈值按画面尺寸自适应），框内读不出再回退整帧放大
+- 常规位置没读出车牌时**自动跳帧深扫**，直到读出为止；命中不足 4 帧会继续补帧做交叉验证（最多 90 帧）
+- 只接受 7 位（普通牌）或 8 位（新能源牌）结果，过滤漏读字符的残缺结果
+- `--keep-crops` 会额外保存候选框图片（含识别失败的帧），便于人工复核
+
+## 已命名视频的处理
+
+文件名本身已是车牌号的视频默认**跳过**，并在日志与 `result.json` 中标记 `skip_named`：
+
+```
+鄂A05HY3.mp4    跳过（文件名已是车牌）
+```
+
+需要重新识别并替换时用 `--named replace`（或 `--all`），日志会标 `[已命名→重识别]`；
+改名时若目标文件已存在，需加 `--overwrite` 才会覆盖。
 
 ## 置信度判定
 
@@ -83,6 +104,6 @@ pyinstaller --noconsole --onedir --name plate-renamer \
 
 ## 注意事项
 
-- 蓝色 HSV 检测对深色车尾、阴影区域可能漏检，脚本会自动退化为整帧 OCR，由多帧投票补足
+- 竖屏远景视频里车牌可能只占画面宽度 10% 左右，候选框阈值已按画面尺寸自适应；仍读不出时会退化为整帧放大 + 跳帧深扫
 - 文件被播放器占用时改名失败（报 `LOCKED`），需关闭占用后重试
 - 改名不做备份，请确认映射无误后再执行
